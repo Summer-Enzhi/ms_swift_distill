@@ -20,4 +20,5 @@ swift rlhf \
     --offload_optimizer true \
     --gc_collect_after_offload true \
     --log_completions true \
+    --temperature 0.9 \
     --deepspeed zero2

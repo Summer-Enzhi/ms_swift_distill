@@ -103,7 +103,8 @@ pip install ms-swift -U
 
 git clone https://github.com/modelscope/ms-swift.git
 cd ms-swift
-pip install -e .
+pip install -e . -i https://mirrors.tencent.com/pypi/simple/
+pip install qwen_omni_utils torchvision torchaudio torch -i https://mirrors.tencent.com/pypi/simple/
 ```
 
 运行环境：

@@ -202,7 +202,7 @@ class DatasetLoader:
         strict: bool = False,
         streaming: bool = False,
         columns: Optional[Dict[str, str]] = None,
-        remove_unused_columns: bool = True,
+        remove_unused_columns: bool = False, # True
     ) -> HfDataset:
         ext = os.path.splitext(dataset_path)[1].lstrip('.')
         file_type = {'jsonl': 'json', 'txt': 'text'}.get(ext) or ext

@@ -21,7 +21,7 @@ logger = get_logger()
 
 class RowPreprocessor:
     standard_keys = [
-        'messages', 'rejected_response', 'label', 'images', 'videos', 'audios', 'tools', 'objects', 'channel'
+        'messages', 'rejected_response', 'label', 'images', 'videos', 'audios', 'tools', 'objects', 'channel', 'prompts'
     ]
 
     def __init__(self,
@@ -175,6 +175,7 @@ class RowPreprocessor:
                     row = []
                 if isinstance(row, dict):
                     row = [row]
+                    
                 for r in row:
                     self._check_objects(r)
                     self._check_messages(r)
@@ -193,11 +194,12 @@ class RowPreprocessor:
                     self._traceback_counter += 1
                 row = []
             new_rows += row
+        
         res = self.rows_to_batched(new_rows)
         self._remove_prefix_keys(res, '__#')  # compat GRPO
         if len(res) == 0:
             res['messages'] = []
-
+        # print(f'res2.keys():{res.keys()}')
         return res
 
     @staticmethod
@@ -312,6 +314,8 @@ class RowPreprocessor:
         ignore_max_length_error = True if isinstance(dataset, HfDataset) and num_proc > 1 else False
         with self._patch_arrow_writer(), safe_ddp_context(None, True):
             try:
+                f = list(dataset.features.keys())
+                print(f'dataset features:{f}')
                 dataset_mapped = dataset.map(
                     self.batched_preprocess,
                     fn_kwargs={
@@ -325,7 +329,7 @@ class RowPreprocessor:
         if isinstance(dataset_mapped, HfDataset) and len(dataset) != len(dataset_mapped):
             logger.info(
                 f'Dataset filtered, origin length: {len(dataset)}, filtered dataset length: {len(dataset_mapped)}')
-
+        print(f'dataset_mapped:{dataset_mapped}')
         return dataset_mapped
 
 

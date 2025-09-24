@@ -445,6 +445,19 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
 
     def _encode(self, inputs: StdTemplateInputs) -> Dict[str, Any]:
         encoded = Template._encode(self, inputs)
+        if hasattr(inputs, 'rejected_response') and getattr(inputs, 'rejected_response') != None and hasattr(self, 'teacher_template'):
+            prompts = getattr(inputs, 'rejected_response')[0]
+            response = getattr(inputs, 'messages')[-1]['content']
+            teacher_inputs = StdTemplateInputs.from_dict(
+                {"messages":[{"role": "user", "content":prompts }, {"role": "assistant", "content": response}]}
+            )
+
+            teacher_inputs = Template._encode(self.teacher_template, teacher_inputs)
+            # teacher_inputs.keys():dict_keys(['input_ids', 'labels', 'loss_scale'])
+            for k,v in teacher_inputs.items():
+                encoded[f'teacher_{k}'] = v
+                # print(f'teacher_inputs[{k}]: {v}')
+
         processor = self.processor
         video_audios_mask = []
         for i, audio in enumerate(inputs.audios):
@@ -571,6 +584,9 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
             b['feature_attention_mask'] for b in batch if b.get('feature_attention_mask') is not None
         ]
         if input_features:
+            if type(input_features[0]) == list:
+                input_features = [torch.tensor(i) for i in input_features]
+                feature_attention_mask = [torch.tensor(i) for i in feature_attention_mask]
             res['input_features'] = torch.concat(input_features)
             res['feature_attention_mask'] = torch.concat(feature_attention_mask)
         return res

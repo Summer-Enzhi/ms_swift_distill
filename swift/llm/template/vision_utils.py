@@ -1,15 +1,24 @@
 # Copyright (c) Alibaba, Inc. and its affiliates.
 import base64
+import gzip
 import math
 import os
 import re
 from io import BytesIO
+import struct
 from typing import Any, Callable, List, TypeVar, Union
 
 import numpy as np
 import requests
 import torch
 from PIL import Image
+import librosa
+import torchaudio
+import numpy as np
+import os
+import torch
+import numpy as np
+import io
 
 from swift.utils import get_env_args
 
@@ -241,11 +250,164 @@ def load_video_minicpmv_mplug_owl3(video: Union[str, bytes], max_num_frames):
     return frames
 
 
-def load_audio(audio: Union[str, bytes], sampling_rate: int, return_sr: bool = False):
-    import librosa
-    audio_io = load_file(audio)
-    res = librosa.load(audio_io, sr=sampling_rate)
-    return res if return_sr else res[0]
+# def load_audio(audio: Union[str, bytes], sampling_rate: int, return_sr: bool = False):
+#     import librosa
+#     audio_io = load_file(audio)
+#     res = librosa.load(audio_io, sr=sampling_rate)
+#     return res if return_sr else res[0]
+
+def open_or_fd(file, mode='rb'):
+    """ fd = open_or_fd(file)
+     copied from kaldi_io
+     Open file, gzipped file, pipe, or forward the file-descriptor.
+     Eventually seeks in the 'file' argument contains ':offset' suffix.
+    """
+    offset = None
+    try:
+        # strip 'ark:' prefix from r{x,w}filename (optional),
+        if re.search('^(ark|scp)(,scp|,b|,t|,n?f|,n?p|,b?o|,n?s|,n?cs)*:', file):
+            (prefix,file) = file.split(':',1)
+        # separate offset from filename (optional),
+        if re.search(':[0-9]+$', file):
+            (file,offset) = file.rsplit(':',1)
+        # input pipe?
+        if file[-1] == '|':
+            fd = os.popen(file[:-1], 'rb') # custom,
+        # output pipe?
+        elif file[0] == '|':
+            fd = os.popen(file[1:], 'wb') # custom,
+        # is it gzipped?
+        elif file.split('.')[-1] == 'gz':
+            fd = gzip.open(file, mode)
+        # a normal file...
+        else:
+            fd = open(file, mode)
+    except TypeError:
+        # 'file' is opened file descriptor,
+        fd = file
+    # Eventually seek to offset,
+    if offset != None: fd.seek(int(offset))
+    return fd
+
+
+def load_ark(ark: str, **kwargs):
+    segs = ark.split(':')
+    offset, length = segs[1].split(',')
+    with open(segs[0], 'rb') as f:
+        f.seek(int(offset))
+        return torchaudio.load(
+            io.BytesIO(f.read(int(length))), **kwargs)
+
+def read_wav_from_fd(ark_with_idx):
+    """
+    从当前 fd 的 seek 位置读取一个完整的 WAV 文件
+    返回 (waveform, sample_rate)
+    """
+    fd = open_or_fd(ark_with_idx)
+    # 1. 读取前 44 字节（WAV 头）
+    header = fd.read(44)
+    if len(header) < 44:
+        raise ValueError("Invalid WAV header (too short)")
+
+    # 2. 解析关键字段
+    riff, file_size, wave = struct.unpack('<4sI4s', header[:12])
+    if riff != b'RIFF' or wave != b'WAVE':
+        raise ValueError("Not a valid WAV file")
+
+    # 3. 解析 fmt 子块（确保是 PCM 格式）
+    fmt_chunk = header[12:36]
+    audio_format, num_channels, sample_rate, byte_rate, block_align, bits_per_sample = \
+        struct.unpack('<HHI I HH', fmt_chunk[8:24])
+    if audio_format != 1:
+        raise ValueError("Only PCM WAV format is supported")
+
+    # 4. 找到 'data' 块的位置和大小
+    pos = 36  # 跳过 RIFF + fmt 子块
+    while pos < len(header):
+        subchunk_id, subchunk_size = struct.unpack('<4sI', header[pos:pos+8])
+        if subchunk_id == b'data':
+            data_size = subchunk_size
+            break
+        pos += 8 + subchunk_size
+    else:
+        raise ValueError("Could not find 'data' chunk in WAV header")
+
+    # 5. 计算完整 WAV 大小（44 + data_size）
+    wav_size = pos + 8 + data_size  # 包含所有子块的总大小
+
+    # 6. 重新读取完整 WAV 数据（从当前 seek 位置开始）
+    fd.seek(-44, io.SEEK_CUR)  # 回退到 WAV 开头
+    wav_bytes = fd.read(wav_size)
+
+    # 7. 用 torchaudio 加载
+    waveform, sr = torchaudio.load(io.BytesIO(wav_bytes))
+    return waveform, sr
+
+
+    
+
+def load_audio(audio: Union[str, bytes], sampling_rate: int = 16000, return_sr: bool = False):
+    """
+    Load audio from various sources including wav-copy, ark files, or regular audio files.
+
+    Args:
+        audio: Audio input, can be a file path (str) or bytes
+        sampling_rate: Target sampling rate (default: 16000)
+        return_sr: Whether to return sampling rate along with audio
+
+    Returns:
+        Audio data (and sampling rate if return_sr is True)
+    """
+    try:
+        # Handle bytes input
+        if isinstance(audio, bytes):
+            audio_io = load_file(audio)
+            res = librosa.load(audio_io, sr=sampling_rate)
+            return res if return_sr else res[0]
+
+        # Handle string path input
+        wav_path = audio
+
+        if "wav-copy" in wav_path:
+            audio, sr = read_wav_from_fd(wav_path.split(" ")[1])
+            if audio.shape[0] >= 2:  # stereo, multichannel to mono
+                audio = audio[:1]
+            if sr != sampling_rate:
+                resampler = torchaudio.transforms.Resample(orig_freq=sr, new_freq=sampling_rate)
+                audio = resampler(audio)
+                sr = sampling_rate
+            audio = audio.squeeze(0).numpy()
+            if len(audio) < sampling_rate:
+                audio = np.pad(audio, (0, sampling_rate - len(audio)))
+
+        elif ".ark" in wav_path:
+            audio, sr = load_ark(wav_path)
+            if audio.shape[0] >= 2:  # stereo, multichannel to mono
+                audio = audio[:1]
+            if sr != sampling_rate:
+                resampler = torchaudio.transforms.Resample(orig_freq=sr, new_freq=sampling_rate)
+                audio = resampler(audio)
+                sr = sampling_rate
+            audio = audio.squeeze(0).numpy()
+            if len(audio) < sampling_rate:
+                audio = np.pad(audio, (0, sampling_rate - len(audio)))
+
+        else:
+            audio_io = load_file(audio)
+            res = librosa.load(audio_io, sr=sampling_rate)
+            return res if return_sr else res[0]
+
+        return (audio, sr) if return_sr else audio
+
+    except Exception as e:
+        print(f"[Warning] Failed to load audio: {e}")
+
+        # 返回一个超长静音数组，比如 10 分钟
+        fallback_len = sampling_rate * 600  # 600 秒 = 10 分钟
+        fallback_audio = np.zeros(fallback_len, dtype=np.float32)
+
+        return (fallback_audio, sampling_rate) if return_sr else fallback_audio
+
 
 
 def load_video_valley(video: Union[str, bytes]):

@@ -27,7 +27,111 @@ Step 3: Configure the Arguments
     Use the following arguments when running the script:
     bash --plugin /path/to/plugin.py --reward_funcs external_math_acc
 """
+try:
+    import jiwer
+except ImportError:
+    raise ImportError("Please install jiwer to use WERORM: pip install jiwer")
 
+
+class WERORM(ORM):
+    """
+    Reward function that calculates the Word Error Rate (WER) between completions and solutions
+    using the jiwer library.
+    A lower WER indicates a better match. The reward is 1 - WER.
+    """
+
+    def __init__(self):
+        super().__init__()
+        # 定义 jiwer 的转换器，与您提供的示例一致
+        self.transform = jiwer.Compose([
+            jiwer.RemoveMultipleSpaces(),
+            jiwer.RemovePunctuation(),
+            jiwer.Strip(),
+            jiwer.ExpandCommonEnglishContractions(),
+            jiwer.ToLowerCase(),
+            jiwer.ReduceToListOfListOfWords()
+            ])
+
+    def __call__(self, completions: List[str], solution: List[str], **kwargs) -> List[float]:
+        """
+        Reward function that calculates 1 - WER using jiwer.
+        Args:
+            completions (list[str]): Generated outputs (hypotheses).
+            solution (list[str]): Ground Truths (references).
+
+        Returns:
+            list[float]: Reward scores (1 - WER), ranging from 0.0 to 1.0.
+        """
+        rewards = []
+
+        for hyp, ref in zip(completions, solution):
+            # 对单个样本计算 WER
+            # jiwer.wer 也可以处理单个字符串，如果不是列表的话
+            wer_score = jiwer.wer(ref, hyp,
+                                  reference_transform=self.transform,
+                                  hypothesis_transform=self.transform)
+            
+            # jiwer.wer 返回的是总的 WER，而不是针对每个句子的独立 WER。
+            # 如果想要每个句子的 WER，你需要调用 jiwer.process_words() 并计算其中的 `wer`.
+            # 或者，更简单地，直接使用 jiwer.wer 对单个句子列表进行计算。
+
+            # 计算奖励：1 - WER。由于 WER 可以大于1（例如，大量插入），我们将其限制在 [0, 1] 范围内。
+            reward = max(0.0, 1.0 - wer_score)
+            rewards.append(reward)
+            print(f'hyp: {hyp}')
+            print(f'ref: {ref}')
+            print(f'wer: {wer_score}')
+        return rewards
+
+# 注册新的 WER 奖励函数
+orms['external_wer'] = WERORM
+
+
+
+class MultiModalAccuracyORM(ORM):
+
+    def __call__(self, completions, solution, **kwargs) -> List[float]:
+        """
+        Reward function that checks if the completion is correct.
+        Args:
+            completions (list[str]): Generated outputs
+            solution (list[str]): Ground Truths.
+
+        Returns:
+            list[float]: Reward scores
+        """
+        rewards = []
+        from math_verify import parse, verify
+        for content, sol in zip(completions, solution):
+            reward = 0.0
+            # Try symbolic verification first
+            try:
+                answer = parse(content)
+                if float(verify(answer, parse(sol))) > 0:
+                    reward = 1.0
+            except Exception:
+                pass  # Continue to next verification method if this fails
+
+            # If symbolic verification failed, try string matching
+            if reward == 0.0:
+                try:
+                    # Extract answer from solution if it has think/answer tags
+                    sol_match = re.search(r'<answer>(.*?)</answer>', sol)
+                    ground_truth = sol_match.group(1).strip() if sol_match else sol.strip()
+
+                    # Extract answer from content if it has think/answer tags
+                    content_match = re.search(r'<answer>(.*?)</answer>', content)
+                    student_answer = content_match.group(1).strip() if content_match else content.strip()
+
+                    # Compare the extracted answers
+                    if student_answer == ground_truth:
+                        reward = 1.0
+                except Exception:
+                    pass  # Keep reward as 0.0 if both methods fail
+            rewards.append(reward)
+        return rewards
+
+orms['external_r1v_acc'] = MultiModalAccuracyORM
 
 # Code borrowed from plugin/orm.py
 class MathAccuracy(ORM):
@@ -134,48 +238,6 @@ class CountdownORM(ORM):
         return rewards
 
 
-class MultiModalAccuracyORM(ORM):
-
-    def __call__(self, completions, solution, **kwargs) -> List[float]:
-        """
-        Reward function that checks if the completion is correct.
-        Args:
-            completions (list[str]): Generated outputs
-            solution (list[str]): Ground Truths.
-
-        Returns:
-            list[float]: Reward scores
-        """
-        rewards = []
-        from math_verify import parse, verify
-        for content, sol in zip(completions, solution):
-            reward = 0.0
-            # Try symbolic verification first
-            try:
-                answer = parse(content)
-                if float(verify(answer, parse(sol))) > 0:
-                    reward = 1.0
-            except Exception:
-                pass  # Continue to next verification method if this fails
-
-            # If symbolic verification failed, try string matching
-            if reward == 0.0:
-                try:
-                    # Extract answer from solution if it has think/answer tags
-                    sol_match = re.search(r'<answer>(.*?)</answer>', sol)
-                    ground_truth = sol_match.group(1).strip() if sol_match else sol.strip()
-
-                    # Extract answer from content if it has think/answer tags
-                    content_match = re.search(r'<answer>(.*?)</answer>', content)
-                    student_answer = content_match.group(1).strip() if content_match else content.strip()
-
-                    # Compare the extracted answers
-                    if student_answer == ground_truth:
-                        reward = 1.0
-                except Exception:
-                    pass  # Keep reward as 0.0 if both methods fail
-            rewards.append(reward)
-        return rewards
 
 
 # ref implementation: https://github.com/huggingface/open-r1/blob/main/src/open_r1/rewards.py
@@ -450,7 +512,6 @@ class CodeRewardByJudge0(ORM):
 orms['external_math_acc'] = MathAccuracy
 orms['external_math_format'] = MathFormat
 orms['external_countdown'] = CountdownORM
-orms['external_r1v_acc'] = MultiModalAccuracyORM
 orms['external_code_reward'] = CodeReward
 orms['external_code_format'] = CodeFormat
 orms['external_code_reward_by_judge0'] = CodeRewardByJudge0

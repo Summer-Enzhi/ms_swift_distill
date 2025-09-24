@@ -441,6 +441,7 @@ class Template(ProcessorMixin):
                 encoded.pop(key)
         if return_template_inputs:
             encoded['template_inputs'] = inputs
+        # print(f"encoded: ===========\n{encoded}\n\n")
         return encoded
 
     def packing_row(self, row: List[Tuple[Dict[str, Any], int]]) -> Dict[str, Any]:
@@ -1035,6 +1036,9 @@ class Template(ProcessorMixin):
         if self.max_length is not None:
             if self.truncation_strategy == 'right':
                 input_ids = input_ids[:self.max_length]
+                if 'prompts_ids' in encoded:
+                    encoded['prompts_ids'] = encoded['prompts_ids'][:self.max_length]
+
                 if labels is not None:
                     labels = labels[:self.max_length]
                 if loss_scale is not None:
@@ -1048,6 +1052,8 @@ class Template(ProcessorMixin):
                         'To avoid this, consider increasing `max_length` or pre-filtering long sequences.',
                         hash_id='max_length_check')
                 input_ids = input_ids[-self.max_length:]
+                if 'prompts_ids' in encoded:
+                    encoded['prompts_ids'] = encoded['prompts_ids'][-self.max_length:]
                 if labels is not None:
                     labels = labels[-self.max_length:]
                 if loss_scale is not None:
@@ -1113,6 +1119,9 @@ class Template(ProcessorMixin):
             for k in list(encoded.keys()):
                 if k.endswith('labels') or k.endswith('loss_scale'):
                     encoded[k] = None
+        # if "prompts" in inputs:
+        #     prompts_ids = self.tokenizer(inputs['prompts'], return_attention_mask=False, add_special_tokens=False)['input_ids']
+        #     encoded['prompts_ids'] = prompts_ids
         return encoded
 
     def _handle_megatron_cp(self, encoded: Dict[str, Any]) -> None:
@@ -1379,31 +1388,42 @@ class Template(ProcessorMixin):
         res = {}
         if packing_mode:
             # only support llm
-            for k in ['input_ids', 'labels', 'position_ids', 'loss_scale']:
+            for k in ['input_ids', 'labels', 'position_ids', 'loss_scale', 
+                      'teacher_input_ids', 'teacher_labels','teacher_loss_scale']:
                 v = self.gather_list(batch, k)
                 if v:
                     res[k] = [v]
         else:
             inputs_embeds = [b['inputs_embeds'] for b in batch if b.get('inputs_embeds') is not None]
             input_ids = [b['input_ids'] for b in batch if b.get('input_ids') is not None]
+            teacher_input_ids = [b['teacher_input_ids'] for b in batch if b.get('teacher_input_ids') is not None]
             channel = [b['channel'] for b in batch if b.get('channel') is not None]
             if inputs_embeds:
                 res['inputs_embeds'] = inputs_embeds
             if input_ids:
                 res['input_ids'] = input_ids
+            if teacher_input_ids:
+                res['teacher_input_ids'] = teacher_input_ids
             if channel:
                 res['channel'] = channel
-            for key in ['labels', 'loss_scale', 'position_ids', 'token_type_ids']:
+            for key in ['labels', 'loss_scale', 'position_ids', 'token_type_ids','teacher_labels','teacher_loss_scale']:
                 val = [b[key] for b in batch if b.get(key) is not None]
                 if val:
                     res[key] = val
 
         keys = [
-            'input_ids', 'inputs_embeds', 'attention_mask', 'labels', 'loss_scale', 'position_ids', 'token_type_ids'
+            'input_ids', 'inputs_embeds', 'attention_mask', 'labels', 'loss_scale', 'position_ids', 'token_type_ids',
+            'teacher_input_ids', 'teacher_labels','teacher_loss_scale'
+        ]
+        keys_teacher = [
+            'teacher_input_ids', 'teacher_labels','teacher_loss_scale', 'teacher_attention_mask'
         ]
         pad_values = [self.tokenizer.pad_token_id, 0., 0, -100, 0., 0., 0]
+        if hasattr(self, 'teacher_tokenizer') and self.teacher_tokenizer is not None:
+            teacher_pad_values = [self.teacher_tokenizer.pad_token_id, -100, 0., 0]
         # Convert to tensor and remove unnecessary dimensions.
         seq_lens = None
+        seq_lens_p = None
         for key in keys:
             if key not in res:
                 continue
@@ -1415,10 +1435,17 @@ class Template(ProcessorMixin):
                 res[key][i] = val
             if not seq_lens:
                 seq_lens = [seq.shape[0] for seq in res[key]]
+            if key == 'teacher_input_ids':
+                seq_lens_p = [seq.shape[0] for seq in res[key]]
         if not packing_mode and seq_lens and ('input_ids' in res or 'inputs_embeds' in res):
             res['attention_mask'] = [torch.ones(seq_len, dtype=torch.int64) for seq_len in seq_lens]
             if self.is_training and self.padding_side == 'left':
                 res['position_ids'] = [torch.arange(seq_len, dtype=torch.int64) for seq_len in seq_lens]
+
+        if not packing_mode and seq_lens_p and ('teacher_input_ids' in res):
+            res['teacher_attention_mask'] = [torch.ones(seq_len, dtype=torch.int64) for seq_len in seq_lens_p]
+            if self.is_training and self.padding_side == 'left':
+                res['teacher_position_ids'] = [torch.arange(seq_len, dtype=torch.int64) for seq_len in seq_lens_p]
 
         if self.use_megatron:
             padding_to = math.ceil(max(seq_lens) / 128) * 128
@@ -1436,15 +1463,35 @@ class Template(ProcessorMixin):
                 pass
             elif padding_to is not None:
                 padding_len = padding_to - seq_lens[0]
-                if padding_len > 0:
+                if padding_len > 0 and "teacher" not in key:
                     res[key][0] = F.pad(res[key][0], (0, padding_len) if padding_right else (padding_len, 0),
                                         'constant', pad_value)
+                    
             res[key] = self._pad_sequence(res[key], pad_value)
+
+        if hasattr(self, 'teacher_tokenizer') and self.teacher_tokenizer is not None:
+            for key, teacher_pad_value in zip(keys_teacher, teacher_pad_values):
+                if key not in res:
+                    continue
+                if self.use_megatron and key == 'position_ids' and self.sequence_parallel_size > 1:
+                    pass
+                elif padding_to is not None:
+                    padding_len_t = padding_to - seq_lens_p[0]
+                    if padding_len_t > 0:
+                        res[key][0] = F.pad(res[key][0], (0, padding_len_t) if padding_right else (padding_len_t, 0),
+                                                'constant', teacher_pad_value)
+                        
+                res[key] = self._pad_sequence(res[key], teacher_pad_value)
+
 
         # multimodal
         res.update(self._data_collator_mm_data(batch))
         if not self.use_megatron and (use_torchacc() or self.sequence_parallel_size > 1):
-            res = self._torchacc_xtuner_data_collator(res, padding_to, self.tokenizer, padding_side)
+            res = self._torchacc_xtuner_data_collator({k:v for k,v in res.items() if "teacher" not in k}, padding_to, self.tokenizer, padding_side)
+            teacher_features = {k:v for k,v in res.items() if "teacher" in k}
+            if teacher_features != {} and hasattr(self, 'teacher_tokenizer') and self.teacher_tokenizer is not None:
+                res2 = self._torchacc_xtuner_data_collator(teacher_features, padding_to, self.teacher_tokenizer, padding_side)
+                res.update(res2)
 
         return res
 
@@ -1503,7 +1550,7 @@ class Template(ProcessorMixin):
         if tokenizer_kwargs is None:
             tokenizer_kwargs = {}
         for key in [
-                'input', 'labels', 'generate', 'chosen_input', 'chosen_labels', 'rejected_input', 'rejected_labels'
+                'input', 'labels', 'generate', 'chosen_input', 'chosen_labels', 'rejected_input', 'rejected_labels', 'prompts_ids'
         ]:
             val = inputs.get(key)  # fix val is a tensor
             if val is None:
