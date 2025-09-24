@@ -1,0 +1,64 @@
+# see rm_plugin example in swift/plugin/rm_plugin.py
+# register customized plugin in external_plugins file
+NCCL_SOCKET_IFNAME=en,eth,em,bond \
+ENABLE_AUDIO_OUTPUT=False \
+USE_AUDIO_IN_VIDEO=False \
+NPROC_PER_NODE=4 \
+CUDA_VISIBLE_DEVICES=0,1,2,3 \
+nohup swift rlhf \
+    --rlhf_type grpo \
+    --model /apdcephfs_qy3/share_976139/users/summerewang/HF/model/Qwen2.5-Omni-7B \
+    --dataset '/apdcephfs_qy3/private_summerewang/distill_sft/ms-swift/ASR_GRPO/slidespeech_train_487h_grpo.jsonl' \
+    --val_dataset '/apdcephfs_qy3/private_summerewang/distill_sft/ms-swift/ASR_GRPO/slidespeech_val_487h_grpo_sampled.jsonl' \
+    --external_plugins /apdcephfs_qy3/private_summerewang/distill_sft/ms-swift/examples/train/grpo/plugin/plugin_wer.py \
+    --reward_funcs external_wer external_wwer \
+    --train_type lora \
+    --lora_rank 32 \
+    --lora_alpha 128 \
+    --target_modules all-linear \
+    --torch_dtype bfloat16 \
+    --num_generations 4 \
+    --max_completion_length 1024 \
+    --num_train_epochs 1 \
+    --per_device_train_batch_size 4 \
+    --per_device_eval_batch_size 4 \
+    --dataloader_num_workers 16 \
+    --dataset_num_proc 16 \
+    --learning_rate 5e-5 \
+    --gradient_accumulation_steps 8 \
+    --eval_steps 200 \
+    --save_steps 200 \
+    --save_total_limit 2 \
+    --logging_steps 5 \
+    --max_length 1024 \
+    --output_dir output/v2_omni_grpo_lora_gpu4 \
+    --warmup_ratio 0.05 \
+    --temperature 1.0 \
+    --system 'You are a speech recognition model.' \
+    --log_completions true \
+    --attn_impl flash_attn \
+    --deepspeed zero2 \
+    --padding_free True \
+    --overlong_filter True \
+    --dynamic_sample True \
+    --max_resample_times 3 >./logs/v2_omni_grpo_lora_gpu4.log 2>&1 &
+
+    # --use_vllm True \
+    # --vllm_mode colocate \
+    # --sleep_level 1 \
+    # --offload_optimizer True \
+    # --offload_model True
+    #--learning_rate 1e-6
+    # --lora_rank 16 \
+    # --lora_alpha 64 \
+    
+# pip install torch==2.7 vllm==0.9 torchaudio torchvision qwen_omni_utils deepspeed gpustat ffmpeg-python Sox pydub librosa soundfile audioread transformers==4.52.0
+# pip install /apdcephfs_qy3/private_summerewang/distill_sft/ms-swift/flash_attn-2.8.0.post2+cu12torch2.7cxx11abiTRUE-cp310-cp310-linux_x86_64.whl
+# yum install ffmpeg ffmpeg-devel sox audacity alsa-lib pulseaudio-libs libsndfile libsndfile-devel
+# cd /apdcephfs_qy3/private_summerewang/distill_sft/ms-swift
+# pip install -e .
+# torch.cuda.is_available()
+
+# swift export \
+#     --adapters /apdcephfs_qy3/private_summerewang/distill_sft/ms-swift/ASR_GRPO/output/v0_omni_grpo_lora/v1-20250810-034000/checkpoint-4000 \
+#     --merge_lora true
